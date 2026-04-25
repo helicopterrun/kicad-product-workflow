@@ -1,0 +1,42 @@
+mpn,manufacturer,alt_mpn_1,alt_mpn_2,lifecycle_status,preferred_distributor,min_qty_price,package,value,function,notes
+# -----------------------------------------------------------------------------
+# approved_parts.csv — company-wide MPN allow-list for this product
+#
+# CI (.github/workflows/hardware-ci.yml) runs tools/check_approved_parts.py
+# against every schematic on push/PR. Components with MPNs not in this list
+# generate warnings (currently) or errors (once the list is comprehensive).
+#
+# Columns:
+#   mpn                  — manufacturer part number (primary)
+#   manufacturer         — component manufacturer
+#   alt_mpn_1/2          — pin-compatible alternates (second/third source)
+#   lifecycle_status     — active / nrnd / eol / obsolete
+#   preferred_distributor— digikey / mouser / lcsc / arrow / newark
+#   min_qty_price        — price at minimum order qty (USD) — for BOM costing
+#   package              — physical package (0603, SOT-23, QFN-32, etc.)
+#   value                — component value or key parameter
+#   function             — regulator / decoupling / mcu / connector / etc.
+#   notes                — free-form, e.g. "prefer for high-temp applications"
+#
+# Lines beginning with # are comments. Lines are otherwise standard CSV.
+# -----------------------------------------------------------------------------
+# --- Passives: resistors ---
+RC0603FR-0710KL,Yageo,CRCW060310K0FKEA,ERJ-3EKF1002V,active,digikey,0.003,0603,10k,resistor 1%,general purpose pull-up/down
+RC0603FR-074K7L,Yageo,CRCW06034K70FKEA,,active,digikey,0.003,0603,4.7k,resistor 1%,I2C pull-up
+RC0603FR-07100RL,Yageo,CRCW0603100RFKEA,,active,digikey,0.003,0603,100,resistor 1%,LED current limit / series term
+# --- Passives: capacitors ---
+CL10B104KB8NNNC,Samsung,GRM188R71H104KA93D,C0603C104K5RACTU,active,digikey,0.005,0603,100nF,MLCC X7R 50V,decoupling default
+CL31A106KBHNNNE,Samsung,GRM31CR61E106KA12L,,active,digikey,0.06,1206,10uF,MLCC X5R 25V,bulk decoupling
+# --- Regulators ---
+AP2112K-3.3TRG1,Diodes Inc,AP2112K-3.3,NCP115ASN330T2G,active,digikey,0.32,SOT-25,3.3V 600mA,LDO,default 3V3 rail for MCU work
+TPS5430DDAR,Texas Instruments,,,active,digikey,3.45,SO-8 PowerPAD,3A sync buck,switcher,5V→3V3 when LDO too lossy
+# --- MCUs ---
+STM32L476RGT6,STMicroelectronics,STM32L476RGT7,,active,digikey,8.50,LQFP-64,Cortex-M4 80MHz 1MB,mcu,low-power default
+ESP32-S3-WROOM-1-N16R8,Espressif,,,active,digikey,3.50,SMD module,ESP32-S3 16MB flash,wifi mcu,wifi/ble projects
+# --- Connectors ---
+USB4110-GF-A,GCT,629105150521,,active,digikey,0.85,SMT,USB-C 24-pin,connector,default USB-C receptacle
+# --- Diodes / protection ---
+PESD3V3L5UV,Nexperia,,,active,digikey,0.12,SOT-23,TVS array,esd,USB/GPIO ESD protection
+# -----------------------------------------------------------------------------
+# Add rows as you qualify new parts. Keep one part per row; use alt_mpn_1/2
+# for pin-compatible alternates, not for substitutes that require re-layout.

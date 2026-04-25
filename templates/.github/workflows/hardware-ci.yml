@@ -1,0 +1,218 @@
+name: hardware-ci
+
+# CI for KiCad product monorepos.
+# - erc-drc: runs on every push/PR touching hardware/
+# - analyze: runs on PR, posts kicad-happy review as PR comment
+# - release: runs on tag push (v*), generates fab package, creates GitHub Release
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'hardware/**'
+      - '.kibot.yaml'
+      - '.github/workflows/hardware-ci.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'hardware/**'
+
+# Allow the release job to push the releases/<tag>/ commit back and create releases
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  KICAD_VERSION: '9.0'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Discover boards: every hardware/*/ folder with a .kicad_pro is a board.
+  # Produces a matrix so erc-drc and analyze fan out per-board.
+  # ---------------------------------------------------------------------------
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      boards: ${{ steps.find.outputs.boards }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        run: |
+          boards=$(find hardware -maxdepth 2 -name '*.kicad_pro' \
+                   -exec dirname {} \; | sed 's|hardware/||' | \
+                   jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "boards=$boards" >> "$GITHUB_OUTPUT"
+          echo "Discovered boards: $boards"
+
+  # ---------------------------------------------------------------------------
+  # ERC + DRC + approved-parts check. Runs on every push/PR.
+  # Fails the build on any error.
+  # ---------------------------------------------------------------------------
+  erc-drc:
+    needs: discover
+    if: needs.discover.outputs.boards != '[]'
+    runs-on: ubuntu-latest
+    container:
+      image: kicad/kicad:9.0
+      options: --user root
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.discover.outputs.boards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ERC
+        run: |
+          cd hardware/${{ matrix.board }}
+          mkdir -p output
+          kicad-cli sch erc \
+            --severity-error --exit-code-violations \
+            --output output/erc.rpt \
+            "${{ matrix.board }}.kicad_sch"
+
+      - name: Run DRC
+        run: |
+          cd hardware/${{ matrix.board }}
+          kicad-cli pcb drc \
+            --severity-error --exit-code-violations \
+            --schematic-parity \
+            --output output/drc.rpt \
+            "${{ matrix.board }}.kicad_pcb"
+
+      - name: Check approved parts
+        run: |
+          python3 tools/check_approved_parts.py \
+            --schematic "hardware/${{ matrix.board }}/${{ matrix.board }}.kicad_sch" \
+            --approved approved_parts.csv \
+            --allow-missing-mpn false
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: erc-drc-${{ matrix.board }}
+          path: hardware/${{ matrix.board }}/output/*.rpt
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # kicad-happy analysis with PR comment. Only on PRs.
+  # Deterministic analysis is free; optional LLM review requires ANTHROPIC_API_KEY.
+  # ---------------------------------------------------------------------------
+  analyze:
+    needs: [discover, erc-drc]
+    if: github.event_name == 'pull_request' && needs.discover.outputs.boards != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.discover.outputs.boards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # for diff-based review
+
+      - name: Run kicad-happy review
+        uses: aklofas/kicad-happy@v2
+        with:
+          project-path: hardware/${{ matrix.board }}
+          output-path: hardware/${{ matrix.board }}/output/happy
+          # Optional: enable AI review. Requires ANTHROPIC_API_KEY in repo secrets.
+          # ai-review: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+
+      - name: Post PR review comment
+        if: always()
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: kicad-happy-${{ matrix.board }}
+          path: hardware/${{ matrix.board }}/output/happy/review.md
+
+      - name: Upload analysis artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: happy-${{ matrix.board }}
+          path: hardware/${{ matrix.board }}/output/happy
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Release job: on tag push, run KiBot for every board, commit releases/<tag>/,
+  # attach artifacts to GitHub Release.
+  # ---------------------------------------------------------------------------
+  release:
+    needs: [discover, erc-drc]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.discover.outputs.boards != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        board: ${{ fromJSON(needs.discover.outputs.boards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Extract tag name
+        id: tag
+        run: echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+
+      - name: Run KiBot (RELEASED variant)
+        uses: INTI-CMNB/KiBot@v2_k9
+        with:
+          config: .kibot.yaml
+          dir: releases/${{ steps.tag.outputs.version }}/${{ matrix.board }}
+          schema: hardware/${{ matrix.board }}/${{ matrix.board }}.kicad_sch
+          board:  hardware/${{ matrix.board }}/${{ matrix.board }}.kicad_pcb
+          variant: RELEASED
+          cache3D: true
+          verbose: 1
+
+      - name: Upload release artifacts to job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.board }}-${{ steps.tag.outputs.version }}
+          path: releases/${{ steps.tag.outputs.version }}/${{ matrix.board }}
+
+      - name: Create/update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.version }}
+          name: ${{ steps.tag.outputs.version }}
+          files: |
+            releases/${{ steps.tag.outputs.version }}/${{ matrix.board }}/**/*
+          generate_release_notes: true
+
+  # ---------------------------------------------------------------------------
+  # Commit the releases/<tag>/ snapshot back to main after a successful release.
+  # Runs once after all board release jobs complete.
+  # ---------------------------------------------------------------------------
+  commit-release:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract tag name
+        id: tag
+        run: echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*-${{ steps.tag.outputs.version }}
+          path: releases/${{ steps.tag.outputs.version }}
+          merge-multiple: false
+
+      - name: Commit release snapshot
+        run: |
+          git config user.name  "hardware-ci[bot]"
+          git config user.email "hardware-ci@users.noreply.github.com"
+          git add releases/${{ steps.tag.outputs.version }}
+          git commit -m "Freeze release ${{ steps.tag.outputs.version }}" || echo "Nothing to commit"
+          git push origin main
